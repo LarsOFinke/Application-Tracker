@@ -7,12 +7,30 @@ from pathlib import Path
 
 from application_tracker.models.Application import Application
 from application_tracker.services.ApplicationData import ApplicationData
-from application_tracker.services.ApplicationInput import ApplicationInput
+from application_tracker.services.ApplicationInput import APPLICATION_COLUMNS, ApplicationInput
 
 STATUSES = ("Interested", "Preparing", "Applied", "Interview", "Offer", "Closed", "Done")
 
 
 class ApplicationMapper:
+    @staticmethod
+    def validate_new_link(existing: list[str], link: str) -> None:
+        # Apply entry-only checks without rejecting legacy lists on unrelated edits.
+        if any(character.isspace() for character in link):
+            raise ValueError("Enter one http:// or https:// link without spaces")
+        if link in existing:
+            raise ValueError("This link is already in the list")
+        ApplicationMapper.validate_links([*existing, link])
+
+    @staticmethod
+    def validate_links(links: list[str]) -> str:
+        if len(links) > 10 or any(not item.startswith(("https://", "http://")) for item in links):
+            raise ValueError("Use at most 10 links beginning with https:// or http://")
+        url = "\n".join(links)
+        if len(url) > 2000:
+            raise ValueError("Links are too long")
+        return url
+
     @staticmethod
     def normalize(raw: ApplicationInput) -> ApplicationInput:
         company, role = raw.company.strip(), raw.role.strip()
@@ -38,11 +56,7 @@ class ApplicationMapper:
         if len(raw.summary) > 20000 or len(raw.hints) > 20000:
             raise ValueError("Summary or hints is too long")
         links = [item.strip() for item in raw.url.splitlines() if item.strip()]
-        if len(links) > 10 or any(not item.startswith(("https://", "http://")) for item in links):
-            raise ValueError("Use at most 10 links beginning with https:// or http://")
-        url = "\n".join(links)
-        if len(url) > 2000:
-            raise ValueError("Links are too long")
+        url = ApplicationMapper.validate_links(links)
         paths = tuple(dict.fromkeys(str(Path(item).expanduser().resolve()) for item in raw.files))
         if len(paths) > 30 or any(len(path) > 4000 for path in paths):
             raise ValueError("Too many files or a file path is too long")
@@ -62,20 +76,14 @@ class ApplicationMapper:
         )
 
     @staticmethod
+    def column_values(source: ApplicationInput | Application) -> dict[str, str]:
+        return {name: getattr(source, name) for name in APPLICATION_COLUMNS}
+
+    @staticmethod
     def to_data(record: Application) -> ApplicationData:
         return ApplicationData(
             id=record.id,
-            company=record.company,
-            role=record.role,
-            field_of_work=record.field_of_work,
-            status=record.status,
-            url=record.url,
-            summary=record.summary,
-            hints=record.hints,
-            contact_name=record.contact_name,
-            contact_email=record.contact_email,
-            contact_phone=record.contact_phone,
-            location=record.location,
+            **ApplicationMapper.column_values(record),
             files=tuple(item.path for item in record.files),
             created_at=record.created_at,
             updated_at=record.updated_at,

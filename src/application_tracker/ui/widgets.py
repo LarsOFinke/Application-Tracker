@@ -10,6 +10,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 
+from application_tracker.services.AuditData import AuditData
 from application_tracker.ui.palette import ACCENT, MUTED, PANEL, PANEL_LIGHT, WHITE
 from application_tracker.ui.StyledButton import StyledButton
 
@@ -118,3 +119,21 @@ def dialog(title: str, content, **kwargs) -> Popup:
         title_color=WHITE,
         **kwargs,
     )
+
+
+def history_rows(rows: BoxLayout, events: list[AuditData], *, show_id: bool = False) -> None:
+    rows.clear_widgets()
+    if not events:
+        rows.add_widget(label("No history yet", height=40))
+    for event in events:
+        stamp = event.happened_at.strftime("%Y-%m-%d %H:%M:%S")
+        reference = f"  ·  #{event.application_id}" if show_id else ""
+        action = event.action.replace("_", " ").capitalize()
+        rows.add_widget(label(f"{stamp}{reference}  ·  {action}", color=ACCENT, bold=True))
+        detail = Label(
+            text=event.detail, color=WHITE, font_size=dp(14), size_hint_y=None, halign="left"
+        )
+        detail.bind(width=lambda item, width: setattr(item, "text_size", (width, None)))
+        detail.bind(texture_size=lambda item, size: setattr(item, "height", size[1] + dp(8)))
+        detail.text_size = (detail.width, None)
+        rows.add_widget(detail)

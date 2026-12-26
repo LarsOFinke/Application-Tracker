@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from application_tracker.services.ApplicationInput import ApplicationInput
 from application_tracker.services.ApplicationMapper import ApplicationMapper
@@ -245,3 +245,66 @@ def test_version_two_database_adds_field_of_work_without_losing_data(tmp_path):
     changed = upgraded.update(created.id, form(field_of_work="Design"))
     assert changed.field_of_work == "Design"
     assert upgraded.history(created.id)[0].detail == "Field of work updated"
+
+
+def test_saved_data_only_writes_editable_fields(tmp_path):
+    service = ApplicationService(make_session_factory(tmp_path / "tracker.sqlite3"))
+    source = service.create(form(company="Source", files=(str(tmp_path / "cv.pdf"),)))
+    target = service.create(form(company="Target"))
+    updated = service.update(target.id, source)
+    assert updated.id == target.id
+    assert updated.created_at == target.created_at
+    assert updated.company == source.company
+    assert updated.files == source.files
+    assert service.get(source.id) == source
+    assert service.get(target.id) == updated
+
+
+def test_new_link_checks_preserve_existing_lists():
+    link = "https://example.org"
+    with pytest.raises(ValueError, match="already"):
+        ApplicationMapper.validate_new_link([link], link)
+    with pytest.raises(ValueError, match="spaces"):
+        ApplicationMapper.validate_new_link([], link + "/two words")
+    with pytest.raises(ValueError, match="10 links"):
+        ApplicationMapper.validate_new_link([link] * 10, link + "/new")
+    legacy = form(url=f"{link}\n{link}")
+    assert ApplicationMapper.normalize(legacy) == legacy
+
+
+def test_deleted_application_history_stays_separate_after_restart(tmp_path):
+    path = tmp_path / "tracker.sqlite3"
+    service = ApplicationService(make_session_factory(path))
+    old = service.create(form())
+    service.delete(old.id)
+    reopened = ApplicationService(make_session_factory(path))
+    new = reopened.create(form(company="Different company"))
+    assert new.id != old.id
+    assert [event.action for event in reopened.history(new.id)] == ["created"]
+    assert [event.action for event in reopened.history(old.id)] == ["deleted", "created"]
+
+
+def test_sidebar_only_loads_details_on_selection(tmp_path):
+    sessions = make_session_factory(tmp_path / "tracker.sqlite3")
+    service = ApplicationService(sessions)
+    saved = service.create(
+        form(contact_name="Straße", field_of_work="Design", files=(str(tmp_path / "cv.pdf"),))
+    )
+    service.create(form(status="Done"))
+    statements = []
+
+    @event.listens_for(sessions.kw["bind"], "before_cursor_execute")
+    def capture(_conn, _cursor, statement, *_args):
+        statements.append(statement.lower())
+
+    rows = service.summaries(include_done=False)
+    assert [row.id for row in rows] == [saved.id]
+    assert len(statements) == 1
+    assert "contact_name" not in statements[0]
+    assert service.summaries(" STRASSE ") == rows
+    assert service.summaries("engineer design") == rows
+    assert len(statements) == 3
+    for sql in statements:
+        assert all(name not in sql for name in ("file_reference", "summary", "hints", "url"))
+    assert service.get(rows[0].id) == saved
+    assert [row.id for row in service.summaries()] == [row.id for row in service.list()]

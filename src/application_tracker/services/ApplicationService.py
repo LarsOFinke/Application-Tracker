@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from application_tracker.models import Application, AuditEvent, FileReference
 from application_tracker.services.ApplicationData import ApplicationData
 from application_tracker.services.ApplicationInput import ApplicationInput
 from application_tracker.services.ApplicationMapper import ApplicationMapper
+from application_tracker.services.ApplicationSummary import ApplicationSummary
 from application_tracker.services.AuditData import AuditData
 
 LABELS = {
@@ -30,43 +30,57 @@ LABELS = {
 }
 
 
+def _matches(record, needle: str) -> bool:
+    # Preserve Unicode case folding and matches spanning adjacent fields.
+    fields = (record.company, record.role, record.field_of_work, record.status, record.contact_name)
+    return needle in " ".join(fields).casefold()
+
+
 class ApplicationService:
     def __init__(self, sessions: sessionmaker):
         self.sessions = sessions
 
+    def summaries(self, query: str = "", *, include_done: bool = True) -> list[ApplicationSummary]:
+        needle = query.strip().casefold()
+        stmt = select(Application.id, Application.company, Application.role, Application.status)
+        if needle:
+            stmt = stmt.add_columns(Application.field_of_work, Application.contact_name)
+        if not include_done:
+            stmt = stmt.where(Application.status != "Done")
+        with self.sessions() as session:
+            rows = session.execute(
+                stmt.order_by(Application.updated_at.desc(), Application.id.desc())
+            )
+            return [
+                ApplicationSummary(row.id, row.company, row.role, row.status)
+                for row in rows
+                if not needle or _matches(row, needle)
+            ]
+
     def list(self, query: str = "") -> list[ApplicationData]:
+        needle = query.strip().casefold()
         with self.sessions() as session:
             records = session.scalars(
                 select(Application)
                 .options(selectinload(Application.files))
                 .order_by(Application.updated_at.desc(), Application.id.desc())
-            ).all()
-            needle = query.strip().casefold()
+            )
             return [
                 ApplicationMapper.to_data(record)
                 for record in records
-                if not needle
-                or needle
-                in " ".join(
-                    (
-                        record.company,
-                        record.role,
-                        record.field_of_work,
-                        record.status,
-                        record.contact_name,
-                    )
-                ).casefold()
+                if not needle or _matches(record, needle)
             ]
+
+    @staticmethod
+    def _require_record(session: Session, record_id: int) -> Application:
+        record = session.get(Application, record_id, options=[selectinload(Application.files)])
+        if record is None:
+            raise ValueError("Application no longer exists")
+        return record
 
     def get(self, record_id: int) -> ApplicationData:
         with self.sessions() as session:
-            record = session.scalar(
-                select(Application)
-                .options(selectinload(Application.files))
-                .where(Application.id == record_id)
-            )
-            if record is None:
-                raise ValueError("Application no longer exists")
+            record = self._require_record(session, record_id)
             return ApplicationMapper.to_data(record)
 
     def history(self, record_id: int | None = None) -> list[AuditData]:
@@ -81,11 +95,15 @@ class ApplicationService:
 
     def create(self, raw: ApplicationInput) -> ApplicationData:
         data = ApplicationMapper.normalize(raw)
-        values = asdict(data)
-        paths = values.pop("files")
+        values = ApplicationMapper.column_values(data)
+        paths = data.files
         now = datetime.now()
         with self.sessions.begin() as session:
-            record = Application(**values, created_at=now, updated_at=now)
+            # Allocate inside INSERT. Deleted IDs still belong to retained history.
+            live = select(func.max(Application.id)).scalar_subquery()
+            audited = select(func.max(AuditEvent.application_id)).scalar_subquery()
+            next_id = func.max(func.coalesce(live, 0), func.coalesce(audited, 0)) + 1
+            record = Application(id=next_id, **values, created_at=now, updated_at=now)
             record.files = [FileReference(path=path) for path in paths]
             session.add(record)
             session.flush()
@@ -96,17 +114,11 @@ class ApplicationService:
 
     def update(self, record_id: int, raw: ApplicationInput) -> ApplicationData:
         data = ApplicationMapper.normalize(raw)
-        values = asdict(data)
-        paths = values.pop("files")
+        values = ApplicationMapper.column_values(data)
+        paths = data.files
         now = datetime.now()
         with self.sessions.begin() as session:
-            record = session.scalar(
-                select(Application)
-                .options(selectinload(Application.files))
-                .where(Application.id == record_id)
-            )
-            if record is None:
-                raise ValueError("Application no longer exists")
+            record = self._require_record(session, record_id)
             events = []
             for key, value in values.items():
                 old = getattr(record, key)
@@ -134,13 +146,7 @@ class ApplicationService:
 
     def mark_done(self, record_id: int) -> ApplicationData:
         with self.sessions.begin() as session:
-            record = session.scalar(
-                select(Application)
-                .options(selectinload(Application.files))
-                .where(Application.id == record_id)
-            )
-            if record is None:
-                raise ValueError("Application no longer exists")
+            record = self._require_record(session, record_id)
             if record.status != "Done":
                 now = datetime.now()
                 old_status = record.status
@@ -166,9 +172,7 @@ class ApplicationService:
 
     def delete(self, record_id: int) -> None:
         with self.sessions.begin() as session:
-            record = session.get(Application, record_id)
-            if record is None:
-                raise ValueError("Application no longer exists")
+            record = self._require_record(session, record_id)
             self._add_events(
                 session,
                 record_id,

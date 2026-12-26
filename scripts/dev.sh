@@ -3,10 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-supported_python() {
-    "$1" -c 'import sys; sys.exit(not ((3, 11) <= sys.version_info[:2] < (3, 14)))' \
-        >/dev/null 2>&1
-}
+source scripts/python.sh
 
 if [[ -n "${DEV_PYTHON:-}" ]]; then
     dev_python="$DEV_PYTHON"
@@ -17,20 +14,7 @@ if [[ -n "${DEV_PYTHON:-}" ]]; then
 else
     dev_python="$PWD/.venv/bin/python"
     if [[ ! -x "$dev_python" ]] || ! supported_python "$dev_python"; then
-        python_bin="${PYTHON_BIN:-}"
-        if [[ -z "$python_bin" ]]; then
-            for candidate in python3.13 python3.12 python3.11 \
-                "$HOME"/Projekte/*/.tools/python/cpython-3.13/bin/python3.13; do
-                if command -v "$candidate" >/dev/null 2>&1 && supported_python "$candidate"; then
-                    python_bin="$candidate"
-                    break
-                fi
-            done
-        fi
-        [[ -n "$python_bin" ]] && supported_python "$python_bin" || {
-            echo 'Python 3.11–3.13 is required. Set PYTHON_BIN to a compatible interpreter.' >&2
-            exit 1
-        }
+        python_bin="$(find_python)"
         if [[ -e .venv ]]; then
             [[ -f .venv/pyvenv.cfg ]] || { echo '.venv exists but is not a virtual environment' >&2; exit 1; }
             rm -rf .venv
